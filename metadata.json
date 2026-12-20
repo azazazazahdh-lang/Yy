@@ -1,0 +1,6 @@
+{
+  "name": "Vamos Cloud",
+  "description": "Cloud Android phone launcher, multi-account isolated WebView manager, proxy/VPN latency scanner, touch macro HUD, and Shizuku/ADB optimization toolkit for Vamos Cloud.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
