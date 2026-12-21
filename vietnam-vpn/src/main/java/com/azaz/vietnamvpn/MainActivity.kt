@@ -1,14 +1,16 @@
 package com.azaz.vietnamvpn
 
-import android.content.ActivityNotFoundException
+import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
-import android.net.Uri
+import android.content.ServiceConnection
 import android.os.Bundle
+import android.os.IBinder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -30,10 +32,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -42,7 +42,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import java.io.File
+import de.blinkt.openvpn.api.IOpenVPNAPIService
+import de.blinkt.openvpn.api.IOpenVPNStatusCallback
+import android.os.RemoteException
 import java.net.HttpURLConnection
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -64,19 +66,174 @@ private data class VietnamRelay(
 }
 
 class MainActivity : ComponentActivity() {
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
-                VietnamVpnScreen()
+    private var vpnApi: IOpenVPNAPIService? = null
+    private var isVpnApiBound = false
+    private var pendingConfig: String? = null
+    private var permissionStage = PermissionStage.NONE
+    private var connectionStatus by mutableStateOf("Desconectada")
+
+    private enum class PermissionStage { NONE, API, VPN }
+
+    private val vpnPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+            val completedStage = permissionStage
+            permissionStage = PermissionStage.NONE
+            when (completedStage) {
+                PermissionStage.API -> {
+                    if (result.resultCode == RESULT_OK) requestVpnPermission()
+                    else connectionStatus = "Permiso para usar OpenVPN denegado"
+                }
+                PermissionStage.VPN -> {
+                    if (result.resultCode == RESULT_OK) startPendingProfile()
+                    else connectionStatus = "Permiso del sistema VPN denegado"
+                }
+                PermissionStage.NONE -> Unit
             }
         }
+
+    private val statusCallback = object : IOpenVPNStatusCallback.Stub() {
+        override fun newStatus(uuid: String?, state: String?, message: String?, level: String?) {
+            runOnUiThread {
+                connectionStatus = listOfNotNull(state, message).filter { it.isNotBlank() }.joinToString(" · ")
+                    .ifBlank { "Estado VPN actualizado" }
+            }
+        }
+    }
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            vpnApi = IOpenVPNAPIService.Stub.asInterface(binder)
+            try {
+                vpnApi?.registerStatusCallback(statusCallback)
+                if (pendingConfig != null) requestApiPermission()
+            } catch (error: RemoteException) {
+                connectionStatus = "No se pudo registrar el estado VPN: ${error.message ?: "error remoto"}"
+            }
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            vpnApi = null
+            connectionStatus = "Se perdió la conexión con OpenVPN"
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val serviceIntent = Intent(IOpenVPNAPIService::class.java.name)
+            .setPackage(OPENVPN_PACKAGE)
+        try {
+            isVpnApiBound = bindService(serviceIntent, serviceConnection, Context.BIND_AUTO_CREATE)
+            if (!isVpnApiBound) {
+                connectionStatus = "Instala OpenVPN for Android para habilitar las conexiones."
+            }
+        } catch (error: SecurityException) {
+            connectionStatus = "OpenVPN no permitió el enlace con su servicio: ${error.message ?: "permiso denegado"}"
+        }
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                VietnamVpnScreen(
+                    connectionStatus = connectionStatus,
+                    onConnect = ::connectToRelay,
+                    onDisconnect = ::disconnectVpn
+                )
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        if (isVpnApiBound) {
+            try {
+                vpnApi?.unregisterStatusCallback(statusCallback)
+            } catch (_: RemoteException) {
+                // The OpenVPN process may have stopped while this activity was closing.
+            }
+            unbindService(serviceConnection)
+            isVpnApiBound = false
+        }
+        vpnApi = null
+        super.onDestroy()
+    }
+
+    private fun connectToRelay(encodedProfile: String) {
+        try {
+            pendingConfig = String(
+                android.util.Base64.decode(encodedProfile, android.util.Base64.DEFAULT),
+                Charsets.UTF_8
+            )
+        } catch (error: IllegalArgumentException) {
+            connectionStatus = "El perfil VPN recibido no es válido"
+            return
+        }
+
+        if (!isVpnApiBound) {
+            connectionStatus = "No se encontró OpenVPN for Android. Instálalo y vuelve a intentar."
+        } else if (vpnApi != null) {
+            requestApiPermission()
+        } else {
+            connectionStatus = "Conectando con el servicio OpenVPN…"
+        }
+    }
+
+    private fun requestApiPermission() {
+        val service = vpnApi ?: return
+        try {
+            val permissionIntent = service.prepare(packageName)
+            if (permissionIntent != null) {
+                permissionStage = PermissionStage.API
+                vpnPermissionLauncher.launch(permissionIntent)
+            } else {
+                requestVpnPermission()
+            }
+        } catch (error: RemoteException) {
+            connectionStatus = "OpenVPN rechazó la solicitud: ${error.message ?: "error remoto"}"
+        }
+    }
+
+    private fun requestVpnPermission() {
+        try {
+            val permissionIntent = vpnApi?.prepareVPNService()
+            if (permissionIntent != null) {
+                permissionStage = PermissionStage.VPN
+                vpnPermissionLauncher.launch(permissionIntent)
+            } else {
+                startPendingProfile()
+            }
+        } catch (error: RemoteException) {
+            connectionStatus = "No se pudo solicitar el permiso VPN: ${error.message ?: "error remoto"}"
+        }
+    }
+
+    private fun startPendingProfile() {
+        val config = pendingConfig ?: return
+        try {
+            vpnApi?.startVPN(config)
+            connectionStatus = "Solicitud enviada; esperando conexión segura…"
+        } catch (error: RemoteException) {
+            connectionStatus = "No se pudo iniciar el túnel: ${error.message ?: "error remoto"}"
+        }
+    }
+
+    private fun disconnectVpn() {
+        try {
+            vpnApi?.disconnect()
+            pendingConfig = null
+            connectionStatus = "Desconectada"
+        } catch (error: RemoteException) {
+            connectionStatus = "No se pudo desconectar: ${error.message ?: "error remoto"}"
+        }
+    }
+
+    companion object {
+        private const val OPENVPN_PACKAGE = "de.blinkt.openvpn"
     }
 }
 
 @androidx.compose.runtime.Composable
-private fun VietnamVpnScreen() {
-    val context = LocalContext.current
+private fun VietnamVpnScreen(
+    connectionStatus: String,
+    onConnect: (String) -> Unit,
+    onDisconnect: () -> Unit
+) {
     val scope = rememberCoroutineScope()
     var relays by remember { mutableStateOf<List<VietnamRelay>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
@@ -94,9 +251,22 @@ private fun VietnamVpnScreen() {
                 Text("Solo muestra servidores VPN Gate identificados en Vietnam (VN).")
             }
             item {
+                Card {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text("VPN: $connectionStatus")
+                        Button(onClick = onDisconnect, modifier = Modifier.fillMaxWidth()) {
+                            Text("Desconectar")
+                        }
+                    }
+                }
+            }
+            item {
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer)) {
                     Text(
-                        "Aviso: son relays voluntarios, no un proveedor comercial. El operador del relay puede observar metadatos; no uses esta VPN para banca, contraseñas ni datos sensibles. Requiere OpenVPN for Android para importar y conectar el perfil.",
+                        "Aviso: son relays voluntarios, no un proveedor comercial. El operador del relay puede observar metadatos; no uses esta VPN para banca, contraseñas ni datos sensibles. La conexión directa requiere OpenVPN for Android instalado como motor.",
                         modifier = Modifier.padding(14.dp),
                         color = MaterialTheme.colorScheme.onErrorContainer
                     )
@@ -154,38 +324,10 @@ private fun VietnamVpnScreen() {
                         )
                         Text("Velocidad reportada: ${"%.2f".format(relay.speedMbps)} Mbps")
                         Button(
-                            onClick = {
-                                scope.launch {
-                                    try {
-                                        val config = android.util.Base64.decode(
-                                            relay.ovpnBase64,
-                                            android.util.Base64.DEFAULT
-                                        )
-                                        val profileDir = File(context.cacheDir, "profiles").apply { mkdirs() }
-                                        val profile = File(profileDir, "Vietnam-${relay.host}.ovpn")
-                                        profile.writeBytes(config)
-                                        val uri: Uri = FileProvider.getUriForFile(
-                                            context,
-                                            "${context.packageName}.files",
-                                            profile
-                                        )
-                                        val openProfile = Intent(Intent.ACTION_VIEW).apply {
-                                            setDataAndType(uri, "application/x-openvpn-profile")
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                        }
-                                        context.startActivity(
-                                            Intent.createChooser(openProfile, "Importar perfil en OpenVPN")
-                                        )
-                                    } catch (_: ActivityNotFoundException) {
-                                        message = "Instala OpenVPN for Android y vuelve a importar el perfil."
-                                    } catch (error: Exception) {
-                                        message = "No se pudo abrir el perfil: ${error.message ?: "error"}"
-                                    }
-                                }
-                            },
+                            onClick = { onConnect(relay.ovpnBase64) },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text("Importar en OpenVPN")
+                            Text("Conectar a este servidor")
                         }
                     }
                 }
