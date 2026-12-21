@@ -25,3 +25,4 @@ dependencyResolutionManagement {
 rootProject.name = "Vamos Cloud"
 
 include(":app")
+include(":vietnam-vpn")
